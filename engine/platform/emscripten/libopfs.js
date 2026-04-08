@@ -22,11 +22,10 @@ if (WASMFS) {
     },
     $OPFS: {
       requestId: 0,
-      worker: null,
       syncfsQueue: new Map(),
       getWorker: () => {
-        if (OPFS.worker) {
-          return OPFS.worker;
+        if (globalThis.opfsWorker) {
+          return globalThis.opfsWorker;
         }
 
         const opfsSyncWorkerSource = `
@@ -41,18 +40,20 @@ function splitPath(path) {
 }
 
 async function openSyncAccessHandleCompat(fileHandle) {
-  // Keep compatibility with old and new Safari signatures.
-  const len = FileSystemFileHandle.prototype.createSyncAccessHandle.length;
-  if (len == 0) {
-    return await fileHandle.createSyncAccessHandle();
-  }
   try {
-    return await fileHandle.createSyncAccessHandle({ mode: 'in-place' });
+    return await fileHandle.createSyncAccessHandle();
   } catch (e) {
-    if (e instanceof TypeError) {
-      return await fileHandle.createSyncAccessHandle();
+    if (e && e.name === 'NoModificationAllowedError') {
+      console.warn("openSyncAccessHandleCompat NoModificationAllowedError, retrying");
+      return new Promise((resolve, reject) => {
+        setTimeout(() => {
+          openSyncAccessHandleCompat(fileHandle).then(resolve).catch(reject);
+        }, 100);
+      });
+    } else {
+      console.error("openSyncAccessHandleCompat error", e);
+      throw e;
     }
-    throw e;
   }
 }
 
@@ -389,8 +390,8 @@ const onmessage = async (event) => {
 self.onmessage = (event) => onmessage(event).catch(console.error);
         `;
         OPFS.opfsSyncWorkerUrl = URL.createObjectURL(new Blob([opfsSyncWorkerSource], { type: 'text/javascript' }));
-        OPFS.worker = new Worker(OPFS.opfsSyncWorkerUrl);
-        return OPFS.worker;
+        globalThis.opfsWorker = new Worker(OPFS.opfsSyncWorkerUrl);
+        return globalThis.opfsWorker;
       },
 
       callWorker: (type, payload, callback) => {
@@ -758,11 +759,6 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         });
       },
       quit: () => {
-        if (OPFS.worker) {
-          OPFS.worker.terminate();
-          OPFS.worker = null;
-          URL.revokeObjectURL(OPFS.opfsSyncWorkerUrl);
-        }
       },
       // high-level API
       opfsDirectoryCache: new Map(),
