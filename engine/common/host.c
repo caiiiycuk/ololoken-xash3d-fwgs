@@ -117,7 +117,7 @@ static bool IsGoodDomain( void ) {
 				|| location.host.startsWith("localhost")
 				|| location.host.startsWith("test.js-dos.com")
 				|| location.host.startsWith("127.0.0.1")
-		), "cdn.dos.zone");
+		), "dos.zone");
 	#else
 		return true;
 	#endif

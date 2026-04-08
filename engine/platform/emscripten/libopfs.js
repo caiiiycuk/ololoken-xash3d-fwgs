@@ -98,7 +98,7 @@ async function getRootDirectory(root) {
   return rootDirectoryCache.get(key);
 }
 
-async function updateMeta(root, anyPath, timestamp, mode, isDir, length) {
+function updateMeta(root, anyPath, timestamp, mode, isDir, length) {
   const path = anyPath.startsWith("/") ? anyPath.substring(1) : anyPath;
   const cached = rootDirectoryCache.get(root);
   if (!cached) {
@@ -111,7 +111,7 @@ async function updateMeta(root, anyPath, timestamp, mode, isDir, length) {
   cached.meta.nodes[path].l = length;
 }
 
-async function getMeta(root, anyPath) {
+function getMeta(root, anyPath) {
   const path = anyPath.startsWith("/") ? anyPath.substring(1) : anyPath;
   const cached = rootDirectoryCache.get(root);
   if (!cached) {
@@ -121,7 +121,7 @@ async function getMeta(root, anyPath) {
   return meta ? { timestamp: new Date(meta.t), mode: meta.m, isDir: meta.d, length: meta.l } : null;
 }
 
-async function removeMeta(root, anyPath) {
+function removeMeta(root, anyPath) {
   const path = anyPath.startsWith("/") ? anyPath.substring(1) : anyPath;
   const cached = rootDirectoryCache.get(root);
   if (!cached) {
@@ -173,15 +173,24 @@ async function openHandle(root, path, create) {
   return await openSyncAccessHandleCompat(fileHandle);
 }
 
-function toUint8Array(contents, length) {
-  if (contents instanceof ArrayBuffer) {
-    contents = new Uint8Array(contents);
-  } else if (ArrayBuffer.isView(contents)) {
-    contents = new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength);
+function readFromHandle(accessHandle, offset, length) {
+  const size = accessHandle.getSize();
+  if (!length) {
+    length = size;
   }
+  if (offset + length > size) {
+    length = size - offset;
+  }
+  if (length < 0) {
+    length = 0;
+  }
+  const contents = new Uint8Array(length);
+  const read = accessHandle.read(contents, { at: offset });
+  return { contents, read };
+}
 
-  if (length === undefined) return contents;
-  return contents.subarray(0, Math.min(length, contents.length));
+function writeToHandle(accessHandle, offset, data, timestamp, mode) {
+  return accessHandle.write(data, { at: offset });
 }
 
 function postSuccess(type, requestId, result, transferable) {
@@ -202,55 +211,141 @@ function postError(type, requestId, error) {
 
 const onmessage = async (event) => {
   const { type, payload = {}, requestId } = event.data || {};
+
+  let cachedHandle = null;
+  let cachedHandlePath = null;
+
+  function updateCachedHandle(accessHandle, path) {
+    if (accessHandle !== cachedHandle && cachedHandle !== null) {
+      cachedHandle.close();
+    }
+    cachedHandle = accessHandle;
+    cachedHandlePath = path;
+  }
+
+  function closeCachedHandle() {
+    if (cachedHandle !== null) {
+      cachedHandle.close();
+      cachedHandle = null;
+      cachedHandlePath = null;
+    }
+  }
+
+  function write(root, path, offset, contents, timestamp, mode, syncCall = false, useHandleCache  = false) {
+    if (contents) { // file
+      if (syncCall) {
+        if (cachedHandlePath === root + path) {
+          const written = writeToHandle(cachedHandle, offset, contents, timestamp, mode);
+          updateMeta(root, path, timestamp, mode, false, cachedHandle.getSize());
+          return written;
+        } else {
+          return null;
+        }
+      }
+
+      return openHandle(root, path, true).then((accessHandle) => {
+        const written = writeToHandle(accessHandle, offset, contents, timestamp, mode);
+        updateMeta(root, path, timestamp, mode, false, accessHandle.getSize());
+        if (useHandleCache) {
+          updateCachedHandle(accessHandle, root + path);
+        } else {
+          accessHandle.close();
+        }
+        return written;
+      });
+    } else {
+      updateMeta(root, path, timestamp, mode, true, 0);
+      return getDirectory(root, path, true).then(() => 0);
+    }
+  }
+
+  function read(root, path, offset, length, syncCall = false, updateHandleCache = false) {
+    if (syncCall) {
+      if (cachedHandlePath === root + path) {
+        return readFromHandle(cachedHandle, offset, length);
+      } else {
+        return null;
+      }
+    }
+
+    return openHandle(root, path, false).then((accessHandle) => {
+      const result = readFromHandle(accessHandle, offset, length);
+      if (updateHandleCache) {
+        updateCachedHandle(accessHandle, root + path);
+      } else {
+        accessHandle.close();
+      }
+      return result;
+    });
+  }
+
   try {
     switch (type) {
-      case 'write': {
-        const { root, path, offset = 0, contents = null, timestamp, mode, writeBeyondEnd = false } = payload;
-        if (contents) { // file
-          const accessHandle = await openHandle(root, path, true);
-          const data = toUint8Array(contents);
-          const written = accessHandle.write(data, { at: offset });
-          await updateMeta(root, path, timestamp, mode, false, accessHandle.getSize());
-          accessHandle.close();
-          postSuccess(type, requestId, { written });
-        } else {
-          await getDirectory(root, path, true);
-          await updateMeta(root, path, timestamp, mode, true, 0);
-          postSuccess(type, requestId, { written: 0 });
+      case 'pwrite': {
+        const { root, parts, timestamp, mode } = payload;
+        parts.sort((a, b) => a.path.localeCompare(b.path));
+        let written = 0;
+        for (const { path, offset, contents } of parts) {
+          let result = write(root, path, offset, contents, timestamp, mode, true);
+          if (result === null) {
+            result = await write(root, path, offset, contents, timestamp, mode, false, true);
+          }
+          written += result;
         }
-        break;
-      }
+        closeCachedHandle();
+        postSuccess(type, requestId, { written });
+      } break;
+      case 'write': {
+        const { root, path, offset = 0, contents = null, timestamp, mode } = payload;
+        const written = await write(root, path, offset, contents, timestamp, mode);
+        postSuccess(type, requestId, { written });
+      } break;
+      case 'pread': {
+        const { root, groups } = payload;
+        const contents = [];
+        for (const parts  of groups) {
+          let totalLength = 0;
+          const partsContent = [];
+          for (const { path, offset, length } of parts) {
+            let result = read(root, path, offset, length, true);
+            if (result === null) {
+              result = await read(root, path, offset, length, false, true);
+            }
+            partsContent.push(result.contents);
+            totalLength += result.contents.length;
+          }
+          if (partsContent.length === 1) {
+            contents.push(partsContent[0]);
+          } else {
+            const content = new Uint8Array(totalLength);
+            let offset = 0;
+            for (const part of partsContent) {
+              content.set(part, offset);
+              offset += part.length;
+            }
+            contents.push(content);
+          }
+        }
+        closeCachedHandle();
+        postSuccess(type, requestId, { contents }, contents.map((c) => c.buffer));
+      } break;
       case 'read': {
         let length = payload.length;
         const { root, path, offset = 0 } = payload;
-        const { timestamp, mode } = await getMeta(root, path);
-        const accessHandle = await openHandle(root, path, false);
-        const size = accessHandle.getSize();
-        if (!length) {
-          length = size;
-        }
-        if (offset + length > size) {
-          length = size - offset;
-        }
-        const contents = new Uint8Array(length);
-        const read = accessHandle.read(contents, { at: offset });
-        accessHandle.close();
-        postSuccess(type, requestId, {
-          contents,
-          read,
-          timestamp,
-          mode,
-        }, [contents.buffer]);
-        break;
-      }
+        const { timestamp, mode } = getMeta(root, path);
+        const result = await read(root, path, offset, length);
+        postSuccess(type, requestId, { ...result, timestamp, mode }, [result.contents.buffer]);
+      } break;
       case 'unlink': {
         const { root, path } = payload;
-        await removeMeta(root, path);
-        const { dir, name } = await getParentDirectory(root, path, false);
-        await dir.removeEntry(name);
+        const paths = Array.isArray(path) ? path : [path];
+        for (const path of paths) {
+          removeMeta(root, path);
+          const { dir, name } = await getParentDirectory(root, path, false);
+          await dir.removeEntry(name);
+        }
         postSuccess(type, requestId, { deleted: true });
-        break;
-      }
+      } break;
       case 'list': {
         const { root } = payload;
         const { dir: rootDir, meta } = await getRootDirectory(root);
@@ -268,7 +363,7 @@ const onmessage = async (event) => {
             if (handle.kind === 'directory') {
               await walk(handle, path);
             } else if (handle.kind === 'file') {
-              const meta = await getMeta(root, path);
+              const meta = getMeta(root, path);
               if (meta) {
                 entries[root + '/' + path] = meta;
               }
@@ -278,14 +373,12 @@ const onmessage = async (event) => {
 
         await walk(rootDir, '');
         postSuccess(type, requestId, entries);
-        break;
-      }
+      } break;
       case 'flush': {
         const { root } = payload;
         await flushMeta(root);
         postSuccess(type, requestId, { flushed: true });
-        break;
-      }
+      } break;
       default:
         throw new Error('unknown OPFS worker message type: ' + type);
     }
@@ -403,6 +496,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
       },
 
       syncFsRemoteWhitelist: null,
+      syncFsOnProgress: null,
       syncfs: (mount, populate, callback) => {
         const queue = OPFS.syncfsQueue.get(mount.mountpoint);
         if (queue.active) {
@@ -581,14 +675,27 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
           // sort paths in ascending order so directory entries are created
           // before the files inside them
           let reportedProgress = 0;
+          if (OPFS.syncFsOnProgress && dst.type === 'local') {
+            OPFS.syncFsOnProgress(0);
+          }
           const updateProgress = (text, i, total) => {
             let progress = Math.round(i * 100 / total);
             if (progress > reportedProgress) {
               reportedProgress = progress;
-              console.log("syncfs:", text, "progress:", reportedProgress + "%");
+              if (OPFS.syncFsOnProgress && dst.type === 'local') {
+                OPFS.syncFsOnProgress(reportedProgress);
+              }
             }
           }
 
+          let delayed = [];
+          function flushDelayed() {
+            const promise = Promise.all(delayed);
+            delayed = [];
+            return promise;
+          }
+
+          let created = 0;
           for (let i = 0; i < create.length; i++) {
             const path = create[i];
             if (dst.type === 'local' && OPFS.syncFsRemoteWhitelist !== null && !OPFS.syncFsRemoteWhitelist.has(path.toLowerCase())) {
@@ -597,7 +704,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
                 continue;
               }
             }
-            await(new Promise((resolve, reject) => {
+            delayed.push(new Promise((resolve, reject) => {
               if (dst.type === 'local') {
                 const entry = src.entries[path];
                 if (entry.isDir) {
@@ -614,14 +721,20 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
                   OPFS.storeRemoteEntry(mount, path, entry, (e) => e ? reject(e) : resolve());
                 });
               }
+            }).then(() => {
+              created += 1;
+              updateProgress(path, created, create.length)
             }));
-            updateProgress(path, i, create.length);
+            if (delayed.length > 64) {
+              await flushDelayed();
+            }
           }
+          await flushDelayed();
 
           // sort paths in descending order so files are deleted before their
           // parent directories
           for (var path of remove.sort().reverse()) {
-            await(new Promise((resolve, reject) => {
+            delayed.push(new Promise((resolve, reject) => {
               if (dst.type === 'local') {
                 OPFS.removeLocalEntry(path, (e) => e ? reject(e) : resolve());
               } else {
@@ -629,10 +742,13 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
               }
             }));
           }
+          await flushDelayed();
 
-          await (new Promise((resolve, reject) => {
-            OPFS.callWorker('flush', { root: mount.mountpoint }, (e) => e ? reject(e) : resolve());
-          }));
+          if (dst.type === 'remote') {
+            await (new Promise((resolve, reject) => {
+              OPFS.callWorker('flush', { root: mount.mountpoint }, (e) => e ? reject(e) : resolve());
+            }));
+          }
         })();
         
         promise.then(() => callback(null));
