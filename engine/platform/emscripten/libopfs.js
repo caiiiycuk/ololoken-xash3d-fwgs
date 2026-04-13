@@ -233,10 +233,12 @@ const onmessage = async (event) => {
   }
 
   function write(root, path, offset, contents, timestamp, mode, syncCall = false, useHandleCache  = false) {
-    if (contents) { // file
+    const isDir = (mode & 0o170000) === 0o040000;
+    if (!isDir) { // file
+      const data = contents ?? new Uint8Array(0);
       if (syncCall) {
         if (cachedHandlePath === root + path) {
-          const written = writeToHandle(cachedHandle, offset, contents, timestamp, mode);
+          const written = writeToHandle(cachedHandle, offset, data, timestamp, mode);
           updateMeta(root, path, timestamp, mode, false, cachedHandle.getSize());
           return written;
         } else {
@@ -245,7 +247,7 @@ const onmessage = async (event) => {
       }
 
       return openHandle(root, path, true).then((accessHandle) => {
-        const written = writeToHandle(accessHandle, offset, contents, timestamp, mode);
+        const written = writeToHandle(accessHandle, offset, data, timestamp, mode);
         updateMeta(root, path, timestamp, mode, false, accessHandle.getSize());
         if (useHandleCache) {
           updateCachedHandle(accessHandle, root + path);
@@ -284,7 +286,7 @@ const onmessage = async (event) => {
     switch (type) {
       case 'pwrite': {
         const { root, parts, timestamp, mode } = payload;
-        parts.sort((a, b) => a.path.localeCompare(b.path));
+        parts.sort();
         let written = 0;
         for (const { path, offset, contents } of parts) {
           let result = write(root, path, offset, contents, timestamp, mode, true);
@@ -351,10 +353,26 @@ const onmessage = async (event) => {
         const { root } = payload;
         const { dir: rootDir, meta } = await getRootDirectory(root);
         const entries = {};
+        let metaChanged = false;
 
-        for (const [path, node] of Object.entries(meta.nodes)) {
-          if (node.d) {
-            entries[root + '/' + path] = { timestamp: new Date(node.t), mode: node.m, isDir: node.d, length: 0 };
+        function ensureParentDirsInMeta(path, timestampMs) {
+          const parts = splitPath(path);
+          if (parts.length < 2) {
+            return;
+          }
+
+          const safeTimestamp = typeof timestampMs === 'number' ? timestampMs : Date.now();
+          for (let i = 1; i < parts.length; i++) {
+            const parentPath = parts.slice(0, i).join('/');
+            if (!meta.nodes[parentPath]) {
+              meta.nodes[parentPath] = {
+                t: safeTimestamp,
+                m: 0o040755,
+                d: true,
+                l: 0,
+              };
+              metaChanged = true;
+            }
           }
         }
 
@@ -364,15 +382,44 @@ const onmessage = async (event) => {
             if (handle.kind === 'directory') {
               await walk(handle, path);
             } else if (handle.kind === 'file') {
-              const meta = getMeta(root, path);
-              if (meta) {
-                entries[root + '/' + path] = meta;
+              const fileMeta = getMeta(root, path);
+              if (fileMeta) {
+                if (fileMeta.isDir) {
+                  // Recover from stale metadata that marked this file path as a directory.
+                  let fileSize = typeof fileMeta.length === 'number' ? fileMeta.length : 0;
+                  try {
+                    const file = await handle.getFile();
+                    fileSize = file.size;
+                  } catch (e) {
+                    console.warn('Failed to read OPFS file size during metadata recovery for "' + path + '"', e);
+                  }
+                  fileMeta.isDir = false;
+                  fileMeta.mode = (fileMeta.mode & ~0o170000) | 0o100000;
+                  fileMeta.length = fileSize;
+                  if (meta.nodes[path]) {
+                    meta.nodes[path].d = false;
+                    meta.nodes[path].m = fileMeta.mode;
+                    meta.nodes[path].l = fileSize;
+                  }
+                  metaChanged = true;
+                }
+                ensureParentDirsInMeta(path, fileMeta.timestamp.getTime());
+                entries[root + '/' + path] = fileMeta;
               }
             }
           }
         }
 
         await walk(rootDir, '');
+
+        for (const [path, node] of Object.entries(meta.nodes)) {
+          if (node.d && !entries[root + '/' + path]) {
+            entries[root + '/' + path] = { timestamp: new Date(node.t), mode: node.m, isDir: node.d, length: 0 };
+          }
+        }
+        if (metaChanged) {
+          await flushMeta(root);
+        }
         postSuccess(type, requestId, entries);
       } break;
       case 'flush': {
@@ -675,6 +722,8 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         const promise = (async () => {
           // sort paths in ascending order so directory entries are created
           // before the files inside them
+          create.sort();
+
           let reportedProgress = 0;
           if (OPFS.syncFsOnProgress && dst.type === 'local') {
             OPFS.syncFsOnProgress(0);
