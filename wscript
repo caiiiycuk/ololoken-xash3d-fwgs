@@ -501,7 +501,7 @@ def configure(conf):
 	else:
 		conf.env.SHAREDIR = conf.env.LIBDIR = conf.env.BINDIR = conf.env.PREFIX
 
-	if not conf.options.BUILD_BUNDLED_DEPS:
+	if not conf.options.BUILD_BUNDLED_DEPS and conf.env.DEST_OS != 'emscripten':
 		# there was a check for system libbacktrace but we can't be sure if it supports fileline or not
 		# therefore, always build libbacktrace ourselves
 
