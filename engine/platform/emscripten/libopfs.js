@@ -21,7 +21,6 @@ if (WASMFS) {
       return '';
     },
     $OPFS: {
-      requestId: 0,
       syncfsQueue: new Map(),
       getWorker: () => {
         if (globalThis.opfsWorker) {
@@ -57,15 +56,21 @@ async function openSyncAccessHandleCompat(fileHandle) {
   }
 }
 
-async function getRootDirectory(root) {
+async function getRootDirectory(root, updateMeta) {
   const key = root || '';
   const cached = rootDirectoryCache.get(key);
-  if (cached) return cached;
+  if (cached && updateMeta !== true) {
+    return cached;
+  }
 
-  let dir = await navigator.storage.getDirectory();
-  for (const part of splitPath(key)) {
-    dir = await dir.getDirectoryHandle(part, { create: true });
-
+  let dir;
+  if (cached) {
+    dir = cached.dir;
+  } else {
+    dir = await navigator.storage.getDirectory();
+    for (const part of splitPath(key)) {
+      dir = await dir.getDirectoryHandle(part, { create: true });
+    }
   }
 
   let meta;
@@ -140,7 +145,7 @@ async function flushMeta(root) {
     try {
       await cached.dir.removeEntry(OPFS_TIMESTAMPS_FILE);
     } catch(e) {
-      // ignore 
+      // ignore
     }
   } else {
     const fileHandle = await cached.dir.getFileHandle(OPFS_TIMESTAMPS_FILE, { create: true });
@@ -190,8 +195,15 @@ function readFromHandle(accessHandle, offset, length) {
   return { contents, read };
 }
 
-function writeToHandle(accessHandle, offset, data, timestamp, mode) {
-  return accessHandle.write(data, { at: offset });
+function writeToHandle(accessHandle, offset, data, timestamp, mode, fileSize) {
+  if (offset > accessHandle.getSize()) {
+    accessHandle.truncate(offset);
+  }
+  const written = accessHandle.write(data, { at: offset });
+  if (typeof fileSize === 'number' && accessHandle.getSize() > fileSize) {
+    accessHandle.truncate(fileSize);
+  }
+  return written;
 }
 
 function postSuccess(type, requestId, result, transferable) {
@@ -232,13 +244,13 @@ const onmessage = async (event) => {
     }
   }
 
-  function write(root, path, offset, contents, timestamp, mode, syncCall = false, useHandleCache  = false) {
+  function write(root, path, offset, contents, timestamp, mode, fileSize, syncCall = false, useHandleCache  = false) {
     const isDir = (mode & 0o170000) === 0o040000;
     if (!isDir) { // file
       const data = contents ?? new Uint8Array(0);
       if (syncCall) {
         if (cachedHandlePath === root + path) {
-          const written = writeToHandle(cachedHandle, offset, data, timestamp, mode);
+          const written = writeToHandle(cachedHandle, offset, data, timestamp, mode, fileSize);
           updateMeta(root, path, timestamp, mode, false, cachedHandle.getSize());
           return written;
         } else {
@@ -247,7 +259,7 @@ const onmessage = async (event) => {
       }
 
       return openHandle(root, path, true).then((accessHandle) => {
-        const written = writeToHandle(accessHandle, offset, data, timestamp, mode);
+        const written = writeToHandle(accessHandle, offset, data, timestamp, mode, fileSize);
         updateMeta(root, path, timestamp, mode, false, accessHandle.getSize());
         if (useHandleCache) {
           updateCachedHandle(accessHandle, root + path);
@@ -288,10 +300,10 @@ const onmessage = async (event) => {
         const { root, parts, timestamp, mode } = payload;
         parts.sort();
         let written = 0;
-        for (const { path, offset, contents } of parts) {
-          let result = write(root, path, offset, contents, timestamp, mode, true);
+        for (const { path, offset, contents, fileSize } of parts) {
+          let result = write(root, path, offset, contents, timestamp, mode, fileSize, true);
           if (result === null) {
-            result = await write(root, path, offset, contents, timestamp, mode, false, true);
+            result = await write(root, path, offset, contents, timestamp, mode, fileSize, false, true);
           }
           written += result;
         }
@@ -299,8 +311,8 @@ const onmessage = async (event) => {
         postSuccess(type, requestId, { written });
       } break;
       case 'write': {
-        const { root, path, offset = 0, contents = null, timestamp, mode } = payload;
-        const written = await write(root, path, offset, contents, timestamp, mode);
+        const { root, path, offset = 0, contents = null, timestamp, mode, fileSize } = payload;
+        const written = await write(root, path, offset, contents, timestamp, mode, fileSize);
         postSuccess(type, requestId, { written });
       } break;
       case 'pread': {
@@ -342,16 +354,23 @@ const onmessage = async (event) => {
       case 'unlink': {
         const { root, path } = payload;
         const paths = Array.isArray(path) ? path : [path];
+        let allDeleted = true;
         for (const path of paths) {
           removeMeta(root, path);
-          const { dir, name } = await getParentDirectory(root, path, false);
-          await dir.removeEntry(name);
+          try {
+            const { dir, name } = await getParentDirectory(root, path, false);
+            await dir.removeEntry(name, { recursive: true });
+          } catch (e) {
+            if (!e || e.name !== 'NotFoundError') {
+              allDeleted = false;
+            }
+          }
         }
-        postSuccess(type, requestId, { deleted: true });
+        postSuccess(type, requestId, { deleted: allDeleted });
       } break;
       case 'list': {
         const { root } = payload;
-        const { dir: rootDir, meta } = await getRootDirectory(root);
+        const { dir: rootDir, meta } = await getRootDirectory(root, true);
         const entries = {};
         let metaChanged = false;
 
@@ -438,6 +457,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         `;
         OPFS.opfsSyncWorkerUrl = URL.createObjectURL(new Blob([opfsSyncWorkerSource], { type: 'text/javascript' }));
         globalThis.opfsWorker = new Worker(OPFS.opfsSyncWorkerUrl);
+        globalThis.opfsWorker.requestId = 0;
         return globalThis.opfsWorker;
       },
 
@@ -447,7 +467,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
           return callback(new Error('OPFS worker not initialized'));
         }
 
-        const selfId = OPFS.requestId++;
+        const selfId = worker.requestId++;
         const handler = (event) => {
           const { type, requestId, ok, result, error } = event.data;
           if (requestId === selfId) {
@@ -491,6 +511,11 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
       },
 
       mount: (mount) => {
+        if (!mount.opts?.root) {
+          console.error('No root provided, root should be the path to the root of OPFS directory (with .emscripten-opfs-stats file)');
+          console.error('Uset it like this: FS.mount(OPFS, { root: "..." }, "' + mount.mountpoint + '")');
+          throw new Error('No root provided');
+        }
         // reuse core MEMFS functionality
         var mnt = MEMFS.mount(mount);
         // If the automatic OPFS persistence option has been selected, then automatically persist
@@ -543,7 +568,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         return mnt;
       },
 
-      syncFsRemoteWhitelist: null,
+      syncFsIgnore: null,
       syncFsOnProgress: null,
       syncfs: (mount, populate, callback) => {
         const queue = OPFS.syncfsQueue.get(mount.mountpoint);
@@ -605,8 +630,18 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         return callback(null, { type: 'local', entries: entries });
       },
       getRemoteSet: (mount, callback) => {
-        OPFS.callWorker('list', { root: mount.mountpoint }, (err, entries) => {
-          callback(err, { type: 'remote', entries });
+        OPFS.callWorker('list', { root: mount.opts.root }, (err, entries) => {
+          const normalized = {}
+          for (const [path, entry] of Object.entries(entries)) {
+            if (mount.opts.folder) {
+              if (path.startsWith(mount.opts.folder)) {
+                normalized[mount.mountpoint + path.substring(mount.opts.folder.length)] = {...entry, path };
+              }
+            } else {
+              normalized[mount.mountpoint + path.substring(mount.opts.root.length)] = {...entry, path };
+            }
+          }
+          callback(err, { type: 'remote', entries: normalized });
         });
       },
       loadLocalEntry: (path, callback) => {
@@ -663,33 +698,35 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         callback(null);
       },
       loadRemoteEntry: (mount, path, callback) => {
-        if (path.startsWith(mount.mountpoint)) {
+        if (path.startsWith(mount.opts.root)) {
           OPFS.callWorker('read', {
-            root: mount.mountpoint,
-            path: path.substring(mount.mountpoint.length),
+            root: mount.opts.root,
+            path: path.substring(mount.opts.root.length),
           }, callback);
         } else {
           callback(new Error('path is not in the mount point'));
         }
       },
       storeRemoteEntry: (mount, path, entry, callback) => {
-        if (path.startsWith(mount.mountpoint)) {
+        if (path.startsWith(mount.opts.root)) {
           OPFS.callWorker('write', {
-            root: mount.mountpoint,
-            path: path.substring(mount.mountpoint.length),
+            root: mount.opts.root,
+            path: path.substring(mount.opts.root.length),
             contents: entry.contents,
             timestamp: entry.timestamp,
             mode: entry.mode,
+            offset: 0,
+            fileSize: entry.contents ? entry.contents.length : undefined,
           }, callback);
         } else {
           callback(new Error('path is not in the mount point'));
         }
       },
       removeRemoteEntry: (mount, path, callback) => {
-        if (path.startsWith(mount.mountpoint)) {
+        if (path.startsWith(mount.opts.root)) {
           OPFS.callWorker('unlink', {
-            root: mount.mountpoint,
-            path: path.substring(mount.mountpoint.length),
+            root: mount.opts.root,
+            path: path.substring(mount.opts.root.length),
           }, callback);
         } else {
           callback(new Error('path is not in the mount point'));
@@ -725,15 +762,15 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
           create.sort();
 
           let reportedProgress = 0;
-          if (OPFS.syncFsOnProgress && dst.type === 'local') {
-            OPFS.syncFsOnProgress(0);
+          if (OPFS.syncFsOnProgress) {
+            OPFS.syncFsOnProgress(0, dst.type, null);
           }
-          const updateProgress = (text, i, total) => {
+          const updateProgress = (path, i, total) => {
             let progress = Math.round(i * 100 / total);
             if (progress > reportedProgress) {
               reportedProgress = progress;
-              if (OPFS.syncFsOnProgress && dst.type === 'local') {
-                OPFS.syncFsOnProgress(reportedProgress);
+              if (OPFS.syncFsOnProgress) {
+                OPFS.syncFsOnProgress(reportedProgress, dst.type, path);
               }
             }
           }
@@ -748,11 +785,8 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
           let created = 0;
           for (let i = 0; i < create.length; i++) {
             const path = create[i];
-            if (dst.type === 'local' && OPFS.syncFsRemoteWhitelist !== null && !OPFS.syncFsRemoteWhitelist.has(path.toLowerCase())) {
-              const entry = src.entries[path];
-              if (!entry.isDir) {
-                continue;
-              }
+            if (!(src.entries[path]?.isDir || dst.entries[path]?.isDir) && OPFS.syncFsIgnore !== null && OPFS.syncFsIgnore(dst.type, 'create', path)) {
+              continue;
             }
             delayed.push(new Promise((resolve, reject) => {
               if (dst.type === 'local') {
@@ -760,7 +794,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
                 if (entry.isDir) {
                   OPFS.storeLocalEntry(path, entry, (e) => e ? reject(e) : resolve());
                 } else {
-                  OPFS.loadRemoteEntry(mount, path, (err, entry) => {
+                  OPFS.loadRemoteEntry(mount, entry.path, (err, entry) => {
                     if (err) return reject(err);
                     OPFS.storeLocalEntry(path, entry, (e) => e ? reject(e) : resolve());
                   });
@@ -768,7 +802,9 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
               } else {
                 OPFS.loadLocalEntry(path, (err, entry) => {
                   if (err) return reject(err);
-                  OPFS.storeRemoteEntry(mount, path, entry, (e) => e ? reject(e) : resolve());
+                  OPFS.storeRemoteEntry(mount,
+                    path.startsWith(mount.opts.root) ? path : mount.opts.root + path,
+                    entry, (e) => e ? reject(e) : resolve());
                 });
               }
             }).then(() => {
@@ -784,11 +820,21 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
           // sort paths in descending order so files are deleted before their
           // parent directories
           for (var path of remove.sort().reverse()) {
+            if (OPFS.syncFsIgnore !== null && OPFS.syncFsIgnore(dst.type, 'remove', path)) {
+              continue;
+            }
+
             delayed.push(new Promise((resolve, reject) => {
               if (dst.type === 'local') {
                 OPFS.removeLocalEntry(path, (e) => e ? reject(e) : resolve());
               } else {
-                OPFS.removeRemoteEntry(mount, path, (e) => e ? reject(e) : resolve());
+                if (mount.opts.root + path !== mount.opts.folder) {
+                  OPFS.removeRemoteEntry(mount,
+                    path.startsWith(mount.opts.root) ? path : mount.opts.root + path,
+                    (e) => e ? reject(e) : resolve());
+                } else {
+                  resolve();
+                }
               }
             }));
           }
@@ -796,12 +842,14 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
 
           if (dst.type === 'remote') {
             await (new Promise((resolve, reject) => {
-              OPFS.callWorker('flush', { root: mount.mountpoint }, (e) => e ? reject(e) : resolve());
+              OPFS.callWorker('flush', { root: mount.opts.root }, (e) => e ? reject(e) : resolve());
             }));
           }
         })();
-        
-        promise.then(() => callback(null));
+
+        promise.then(() => {
+          callback(null)
+        });
         promise.catch((e) => {
           console.error('reconcile error', e);
           callback(e);
