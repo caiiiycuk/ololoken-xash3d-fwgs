@@ -2862,7 +2862,7 @@ void CL_ProcessFile( qboolean successfully_received, const char *filename )
 	if( COM_CheckString( filename ) && successfully_received )
 	{
 		if( filename[0] != '!' )
-			Con_Printf( "processing %s\n", filename );
+			Con_Printf( "^2successfully downloaded ^3%s^2!^7\n", filename );
 
 		if( !Q_strnicmp( filename, DEFAULT_DOWNLOADED_DIRECTORY, sizeof( DEFAULT_DOWNLOADED_DIRECTORY ) - 1 ))
 		{
