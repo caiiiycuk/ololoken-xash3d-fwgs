@@ -38,15 +38,22 @@ function splitPath(path) {
   return path.split('/').filter((p) => p.length > 0);
 }
 
-async function openSyncAccessHandleCompat(fileHandle) {
+async function openSyncAccessHandleCompat(fileHandle, mode = 'readwrite') {
   try {
+    if (mode === 'read-only') {
+      return await fileHandle.createSyncAccessHandle({ mode: 'read-only' });
+    }
     return await fileHandle.createSyncAccessHandle();
   } catch (e) {
+    if (mode === 'read-only' && e && (e.name === 'TypeError' || e.name === 'NotSupportedError')) {
+      console.warn("openSyncAccessHandleCompat read-only mode unsupported, retrying without mode");
+      return await openSyncAccessHandleCompat(fileHandle);
+    }
     if (e && e.name === 'NoModificationAllowedError') {
       console.warn("openSyncAccessHandleCompat NoModificationAllowedError, retrying");
       return new Promise((resolve, reject) => {
         setTimeout(() => {
-          openSyncAccessHandleCompat(fileHandle).then(resolve).catch(reject);
+          openSyncAccessHandleCompat(fileHandle, mode).then(resolve).catch(reject);
         }, 100);
       });
     } else {
@@ -77,7 +84,7 @@ async function getRootDirectory(root, updateMeta) {
   let accessHandle;
   try {
     const fileHandle = await dir.getFileHandle(OPFS_TIMESTAMPS_FILE, { create: false });
-    accessHandle = await openSyncAccessHandleCompat(fileHandle);
+    accessHandle = await openSyncAccessHandleCompat(fileHandle, 'read-only');
     const fileSize = accessHandle.getSize();
     if (fileSize > 0) {
       const buffer = new Uint8Array(fileSize);
@@ -173,10 +180,10 @@ async function getParentDirectory(root, path, create) {
   return { dir, name: parts[parts.length - 1] };
 }
 
-async function openHandle(root, path, create) {
+async function openHandle(root, path, create, mode = 'readwrite') {
   const { dir, name } = await getParentDirectory(root, path, create);
   const fileHandle = await dir.getFileHandle(name, { create });
-  return await openSyncAccessHandleCompat(fileHandle);
+  return await openSyncAccessHandleCompat(fileHandle, mode);
 }
 
 function readFromHandle(accessHandle, offset, length) {
@@ -283,7 +290,7 @@ const onmessage = async (event) => {
       }
     }
 
-    return openHandle(root, path, false).then((accessHandle) => {
+    return openHandle(root, path, false, 'read-only').then((accessHandle) => {
       const result = readFromHandle(accessHandle, offset, length);
       if (updateHandleCache) {
         updateCachedHandle(accessHandle, root + path);
@@ -298,7 +305,7 @@ const onmessage = async (event) => {
     switch (type) {
       case 'pwrite': {
         const { root, parts, timestamp, mode } = payload;
-        parts.sort();
+        parts.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.offset - b.offset));
         let written = 0;
         for (const { path, offset, contents, fileSize } of parts) {
           let result = write(root, path, offset, contents, timestamp, mode, fileSize, true);
@@ -307,6 +314,9 @@ const onmessage = async (event) => {
           }
           written += result;
         }
+        // close (flush) the cached handle before responding: the caller may
+        // start a direct main-thread read of this data as soon as it sees the
+        // response
         closeCachedHandle();
         postSuccess(type, requestId, { written });
       } break;
@@ -318,15 +328,19 @@ const onmessage = async (event) => {
       case 'pread': {
         const { root, groups } = payload;
         const contents = [];
-        for (const parts  of groups) {
+        for (const parts of groups) {
+          // sort by path/offset for access-handle cache locality, but keep the
+          // original positions so the concatenated output order is preserved
+          const indexed = parts.map((part, i) => ({ ...part, i }));
+          indexed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.offset - b.offset));
+          const partsContent = new Array(parts.length);
           let totalLength = 0;
-          const partsContent = [];
-          for (const { path, offset, length } of parts) {
+          for (const { path, offset, length, i } of indexed) {
             let result = read(root, path, offset, length, true);
             if (result === null) {
               result = await read(root, path, offset, length, false, true);
             }
-            partsContent.push(result.contents);
+            partsContent[i] = result.contents;
             totalLength += result.contents.length;
           }
           if (partsContent.length === 1) {
@@ -341,13 +355,13 @@ const onmessage = async (event) => {
             contents.push(content);
           }
         }
-        closeCachedHandle();
         postSuccess(type, requestId, { contents }, contents.map((c) => c.buffer));
       } break;
       case 'read': {
         let length = payload.length;
         const { root, path, offset = 0 } = payload;
-        const { timestamp, mode } = getMeta(root, path);
+        const meta = getMeta(root, path) ?? { timestamp: new Date(), mode: 0o100644 };
+        const { timestamp, mode } = meta;
         const result = await read(root, path, offset, length);
         postSuccess(type, requestId, { ...result, timestamp, mode }, [result.contents.buffer]);
       } break;
@@ -401,27 +415,37 @@ const onmessage = async (event) => {
             if (handle.kind === 'directory') {
               await walk(handle, path);
             } else if (handle.kind === 'file') {
-              const fileMeta = getMeta(root, path);
-              if (fileMeta) {
-                if (fileMeta.isDir) {
-                  // Recover from stale metadata that marked this file path as a directory.
-                  let fileSize = typeof fileMeta.length === 'number' ? fileMeta.length : 0;
-                  try {
-                    const file = await handle.getFile();
-                    fileSize = file.size;
-                  } catch (e) {
-                    console.warn('Failed to read OPFS file size during metadata recovery for "' + path + '"', e);
-                  }
-                  fileMeta.isDir = false;
-                  fileMeta.mode = (fileMeta.mode & ~0o170000) | 0o100000;
-                  fileMeta.length = fileSize;
-                  if (meta.nodes[path]) {
-                    meta.nodes[path].d = false;
-                    meta.nodes[path].m = fileMeta.mode;
-                    meta.nodes[path].l = fileSize;
-                  }
-                  metaChanged = true;
+              let fileMeta = getMeta(root, path);
+              if (fileMeta && fileMeta.isDir) {
+                // Recover from stale metadata that marked this file path as a directory.
+                let fileSize = typeof fileMeta.length === 'number' ? fileMeta.length : 0;
+                try {
+                  const file = await handle.getFile();
+                  fileSize = file.size;
+                } catch (e) {
+                  console.warn('Failed to read OPFS file size during metadata recovery for "' + path + '"', e);
                 }
+                fileMeta.isDir = false;
+                fileMeta.mode = (fileMeta.mode & ~0o170000) | 0o100000;
+                fileMeta.length = fileSize;
+                if (meta.nodes[path]) {
+                  meta.nodes[path].d = false;
+                  meta.nodes[path].m = fileMeta.mode;
+                  meta.nodes[path].l = fileSize;
+                }
+                metaChanged = true;
+              } else if (!fileMeta) {
+                // A file placed into OPFS outside of this library has no stats
+                // entry; expose it with fallback metadata so populate still
+                // sees it (stats are recreated on the next persist).
+                try {
+                  const file = await handle.getFile();
+                  fileMeta = { timestamp: new Date(file.lastModified), mode: 0o100644, isDir: false, length: file.size };
+                } catch (e) {
+                  console.warn('Failed to read OPFS file without stats entry "' + path + '", skipping', e);
+                }
+              }
+              if (fileMeta) {
                 ensureParentDirsInMeta(path, fileMeta.timestamp.getTime());
                 entries[root + '/' + path] = fileMeta;
               }
@@ -441,6 +465,19 @@ const onmessage = async (event) => {
         }
         postSuccess(type, requestId, entries);
       } break;
+      case 'catalog': {
+        // Like 'list', but built purely from the stats file without walking
+        // the OPFS directory tree. Every write and unlink goes through this
+        // worker and keeps the stats up to date, so this is a cheap way to
+        // get the remote set when persisting (MEMFS -> OPFS).
+        const { root } = payload;
+        const { meta } = await getRootDirectory(root);
+        const entries = {};
+        for (const [path, node] of Object.entries(meta.nodes)) {
+          entries[root + '/' + path] = { timestamp: new Date(node.t), mode: node.m, isDir: node.d, length: node.l };
+        }
+        postSuccess(type, requestId, entries);
+      } break;
       case 'flush': {
         const { root } = payload;
         await flushMeta(root);
@@ -451,6 +488,8 @@ const onmessage = async (event) => {
     }
   } catch (error) {
     postError(type, requestId, error);
+  } finally {
+    closeCachedHandle();
   }
 };
 self.onmessage = (event) => onmessage(event).catch(console.error);
@@ -513,7 +552,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
       mount: (mount) => {
         if (!mount.opts?.root) {
           console.error('No root provided, root should be the path to the root of OPFS directory (with .emscripten-opfs-stats file)');
-          console.error('Uset it like this: FS.mount(OPFS, { root: "..." }, "' + mount.mountpoint + '")');
+          console.error('Use it like this: FS.mount(OPFS, { root: "..." }, "' + mount.mountpoint + '")');
           throw new Error('No root provided');
         }
         // reuse core MEMFS functionality
@@ -576,25 +615,37 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
           queue.delayed.push({ populate, callback });
           return;
         }
-
         queue.active = true;
+
+        const finish = (err) => {
+          queue.active = false;
+          callback(err);
+          // the callback may have synchronously started a new sync, which
+          // will drain the queue itself when it finishes
+          if (!queue.active && queue.delayed.length > 0) {
+            const next = queue.delayed.shift();
+            OPFS.syncfs(mount, next.populate, next.callback);
+          }
+        };
+
+        if (populate) {
+          // direct reads must not reuse directory handles from a previous sync
+          OPFS.remoteDirectoryHandles.clear();
+        }
+
         OPFS.getLocalSet(mount, (err, local) => {
-          if (err) return callback(err);
+          if (err) return finish(err);
 
-          OPFS.getRemoteSet(mount, (err, remote) => {
-            if (err) return callback(err);
+          // populate needs the real on-disk state, so it walks the OPFS tree
+          // ('list'); persist only diffs against the last known remote state,
+          // so the stats-only 'catalog' is enough and avoids the walk
+          OPFS.getRemoteSet(mount, populate ? 'list' : 'catalog', (err, remote) => {
+            if (err) return finish(err);
 
-            var src = populate ? remote : local;
-            var dst = populate ? local : remote;
+            const src = populate ? remote : local;
+            const dst = populate ? local : remote;
 
-            OPFS.reconcile(mount, src, dst, (err) => {
-              queue.active = false;
-              callback(err);
-              if (!queue.active && queue.delayed.length > 0) {
-                const { populate, callback } = queue.delayed.shift();
-                OPFS.syncfs(mount, populate, callback);
-              }
-            });
+            OPFS.reconcile(mount, src, dst, finish);
           });
         });
       },
@@ -629,8 +680,10 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
 
         return callback(null, { type: 'local', entries: entries });
       },
-      getRemoteSet: (mount, callback) => {
-        OPFS.callWorker('list', { root: mount.opts.root }, (err, entries) => {
+      /* command is 'list' (walk the OPFS tree) or 'catalog' (stats file only) */
+      getRemoteSet: (mount, command, callback) => {
+        OPFS.callWorker(command, { root: mount.opts.root }, (err, entries) => {
+          if (err) return callback(err);
           const normalized = {}
           for (const [path, entry] of Object.entries(entries)) {
             if (mount.opts.folder) {
@@ -641,7 +694,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
               normalized[mount.mountpoint + path.substring(mount.opts.root.length)] = {...entry, path };
             }
           }
-          callback(err, { type: 'remote', entries: normalized });
+          callback(null, { type: 'remote', entries: normalized });
         });
       },
       loadLocalEntry: (path, callback) => {
@@ -697,15 +750,38 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
 
         callback(null);
       },
-      loadRemoteEntry: (mount, path, callback) => {
-        if (path.startsWith(mount.opts.root)) {
-          OPFS.callWorker('read', {
-            root: mount.opts.root,
-            path: path.substring(mount.opts.root.length),
-          }, callback);
-        } else {
-          callback(new Error('path is not in the mount point'));
+      // directory handle promises for direct OPFS reads, keyed by absolute
+      // OPFS directory path; only valid within a single populate
+      remoteDirectoryHandles: new Map(),
+      openRemoteDirectory: (parts) => {
+        const key = parts.join('/');
+        let promise = OPFS.remoteDirectoryHandles.get(key);
+        if (!promise) {
+          promise = parts.length === 0 ?
+            navigator.storage.getDirectory() :
+            OPFS.openRemoteDirectory(parts.slice(0, -1))
+              .then((dir) => dir.getDirectoryHandle(parts[parts.length - 1]));
+          OPFS.remoteDirectoryHandles.set(key, promise);
         }
+        return promise;
+      },
+      loadRemoteEntry: (mount, entry, callback) => {
+        // contents are read directly on this thread: async OPFS reads take no
+        // locks, so they don't conflict with the worker and many of them can
+        // run in parallel without a worker round-trip per file
+        const parts = entry.path.split('/').filter((part) => part.length > 0);
+        const name = parts.pop();
+        OPFS.openRemoteDirectory(parts)
+          .then((dir) => dir.getFileHandle(name))
+          .then((fileHandle) => fileHandle.getFile())
+          .then((file) => file.arrayBuffer())
+          .then(
+            (contents) => callback(null, {
+              timestamp: entry.timestamp,
+              mode: entry.mode,
+              contents: new Uint8Array(contents),
+            }),
+            callback);
       },
       storeRemoteEntry: (mount, path, entry, callback) => {
         if (path.startsWith(mount.opts.root)) {
@@ -794,9 +870,9 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
                 if (entry.isDir) {
                   OPFS.storeLocalEntry(path, entry, (e) => e ? reject(e) : resolve());
                 } else {
-                  OPFS.loadRemoteEntry(mount, entry.path, (err, entry) => {
+                  OPFS.loadRemoteEntry(mount, entry, (err, loaded) => {
                     if (err) return reject(err);
-                    OPFS.storeLocalEntry(path, entry, (e) => e ? reject(e) : resolve());
+                    OPFS.storeLocalEntry(path, loaded, (e) => e ? reject(e) : resolve());
                   });
                 }
               } else {
@@ -871,7 +947,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         });
       },
 
-      opfsWrite: async (root, path, offset, contents) => {
+      opfsWrite: async (root, path, offset, contents, fileSize) => {
         let cache = OPFS.opfsDirectoryCache.get(root);
         if (!cache) {
           cache = new Set();
@@ -893,7 +969,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
         }
 
         return new Promise((resolve, reject) => {
-          OPFS.callWorker("write", { root, path, offset, contents, timestamp: new Date(), mode: 0o100666 }, (err, result) => {
+          OPFS.callWorker("write", { root, path, offset, contents, fileSize, timestamp: new Date(), mode: 0o100666 }, (err, result) => {
             if (err) {
               reject(err);
             } else {
@@ -1007,7 +1083,7 @@ self.onmessage = (event) => onmessage(event).catch(console.error);
               for (let i = 0; i < total; i++) {
                 const { arrayBuffer, targetPath } = matched[i];
                 const data = new Uint8Array(await arrayBuffer());
-                await OPFS.opfsWrite(directory, targetPath, 0, data);
+                await OPFS.opfsWrite(directory, targetPath, 0, data, data.length);
                 size += data.length;
                 const sizeStr = (size / 1024 / 1024).toFixed(2) + " MB";
                 let progress = Math.round(size * 100 / totalSize);

@@ -171,7 +171,7 @@ mergeInto(LibraryManager.library, {
                 if (_JS_HTTP_IsDebugEnabled()) console.log("[http_downloader.js] Executing delayed FS.syncfs now...");
                 FS.syncfs(false, function (err) {
                     if (err) console.error("[http_downloader.js] FS.syncfs Error: ", err);
-                    else console.log(`[${new Date().toLocaleTimeString()}] %c[http_downloader.js] FS.syncfs Successful! Files saved to IndexedDB.`, "color: #008000; font-weight: bold;");
+                    else console.log(`[${new Date().toLocaleTimeString()}] %c[http_downloader.js] New files saved successfully!`, "color: #008000; font-weight: bold;");
                 });
             }, 1000); // Delay 1000 ms (1 second)
         }
