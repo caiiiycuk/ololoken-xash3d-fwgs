@@ -14,6 +14,8 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 */
 
+/* Implementing downloading via Java Script in a browser by Anfit*/
+
 #include "common.h"
 #include "client.h" // ConnectionProgress
 #include "netchan.h"
@@ -21,7 +23,7 @@ GNU General Public License for more details.
 #include "ipv6text.h"
 #include "net_ws_private.h"
 #include "miniz.h"
-
+#include "net_http_js_bridge.c"  //JS file http(s) download implementation
 /*
 =================================================
 
@@ -30,6 +32,20 @@ HTTP downloader
 =================================================
 */
 
+//FOR DEV MODE!!!
+EMSCRIPTEN_KEEPALIVE qboolean dev_console_messages = false;
+
+#define Con_Reportf(...) \
+    do { \
+        if (dev_console_messages) { \
+            Con_Printf(__VA_ARGS__); \
+        } else { \
+            (Con_Reportf)(__VA_ARGS__); \
+        } \
+    } while(0)
+
+
+
 #define MAX_HTTP_BUFFER_SIZE (BIT( 16 ))
 
 typedef struct httpserver_s
@@ -37,6 +53,7 @@ typedef struct httpserver_s
 	char host[256];
 	int port;
 	char path[MAX_SYSPATH];
+	qboolean is_https; // true - https://, false - http://
 	struct httpserver_s *next;
 } httpserver_t;
 
@@ -101,6 +118,8 @@ static int HTTP_FileResolveNS( httpfile_t *file );
 static int HTTP_FileSendRequest( httpfile_t *file );
 static int HTTP_FileDecompress( httpfile_t *file );
 
+static int js_socket_counter = 1000; // Let's start with 1000 to avoid overlapping with default values.
+
 /*
 ==============
 HTTP_FreeFile
@@ -126,7 +145,7 @@ static void HTTP_FreeFile( httpfile_t *file, qboolean error )
 
 	if( file->socket != -1 )
 	{
-		closesocket( file->socket );
+		JS_HTTP_Free( file->socket );		
 		http.active_count--;
 	}
 
@@ -211,179 +230,70 @@ static int HTTP_FileQueue( httpfile_t *file )
 
 static int HTTP_FileResolveNS( httpfile_t *file )
 {
-	net_gai_state_t res;
+	// In WebAssembly, the browser will resolve DNS automatically when calling fetch.
+	// Therefore, we simply simulate an immediate successful URL resolution.
 
-	if( http.resolving )
-		return 0;
-
-	memset( &file->addr, 0, sizeof( file->addr ));
-
-	res = NET_StringToSockaddr( file->server->host, &file->addr, true, AF_UNSPEC );
-
-	switch( file->addr.ss_family )
-	{
-	case AF_INET:
-		((struct sockaddr_in *)&file->addr)->sin_port = MSG_BigShort( file->server->port );
-		break;
-	case AF_INET6:
-		((struct sockaddr_in6 *)&file->addr)->sin6_port = MSG_BigShort( file->server->port );
-		break;
-	}
-
-	if( res == NET_EAI_AGAIN )
-	{
-		http.resolving = true;
-		return 0;
-	}
-
-	if( res == NET_EAI_NONAME )
-	{
-		Con_Printf( S_ERROR "failed to resolve server address for %s!\n", file->server->host );
-		HTTP_FreeFile( file, true );
-		return 0;
-	}
-
-	file->pfn_process = HTTP_FileCreateSocket;
-	return 1;
+	// Move the state machine to the next step
+    file->pfn_process = HTTP_FileCreateSocket;
+    
+    // Return 1 so that the engine will move forward immediately in the same frame
+    return 1;
 }
 
 static int HTTP_FileCreateSocket( httpfile_t *file )
 {
-	uint mode = 1;
-	int res;
+	// Instead of a system socket descriptor, we generate a unique ID for the JS driver
+    file->socket = js_socket_counter++;
+    
+    http.active_count++;
 
-	file->socket = socket( file->addr.ss_family, SOCK_STREAM, IPPROTO_TCP );
-
-	if( file->socket < 0 )
-	{
-		Con_Printf( S_ERROR "%s: socket() returned %s\n", __func__, NET_ErrorString());
-		HTTP_FreeFile( file, true );
-		return 0;
-	}
-
-	if( ioctlsocket( file->socket, FIONBIO, (void *)&mode ) < 0 )
-	{
-		Con_Printf( S_ERROR "%s: ioctl() returned %s\n", __func__, NET_ErrorString());
-		HTTP_FreeFile( file, true );
-		return 0;
-	}
-
-#if XASH_LINUX
-
-	res = fcntl( file->socket, F_GETFL, 0 );
-
-	if( res < 0 )
-	{
-		Con_Printf( S_ERROR "%s: fcntl( F_GETFL ) returned %s\n", __func__, NET_ErrorString());
-		HTTP_FreeFile( file, true );
-		return 0;
-	}
-
-	// SOCK_NONBLOCK is not portable, so use fcntl
-	if( fcntl( file->socket, F_SETFL, res | O_NONBLOCK ) < 0 )
-	{
-		Con_Printf( S_ERROR "%s: fcntl( F_SETFL ) returned %s\n", __func__, NET_ErrorString());
-		HTTP_FreeFile( file, true );
-		return 0;
-	}
-#endif
-
-	http.active_count++;
-	file->pfn_process = HTTP_FileConnect;
-	return 1;
+    file->pfn_process = HTTP_FileConnect;
+    return 1;
 }
 
 static int HTTP_FileConnect( httpfile_t *file )
 {
-	string useragent;
-	int res = connect( file->socket, (struct sockaddr *)&file->addr, NET_SockAddrLen( &file->addr ));
+	// In WebAssembly, we don't need to manually create a TCP connection and assemble a raw HTTP request.
+	// We clear timeout locks, as the original does upon a successful connection.
+    file->blocktime = 0;
+    file->bytes_sent = 0;
+    file->header_size = 0;
 
-	if( res < 0 )
-	{
-		int err = WSAGetLastError();
-
-		switch( err )
-		{
-		case WSAEISCONN:
-			// we're connected, proceed
-			break;
-		case WSAEWOULDBLOCK:
-		case WSAEINPROGRESS:
-		case WSAEALREADY:
-			// add to the timeout
-			file->blocktime += host.frametime;
-			file->blockreason = "request send";
-			return 0;
-		default:
-			// error, exit
-			Con_Printf( S_ERROR "cannot connect to server: %s\n", NET_ErrorString( ));
-			HTTP_FreeFile( file, true );
-			return 0;
-		}
-	}
-
-	file->blocktime = 0;
-
-	if( !COM_CheckStringEmpty( http_useragent.string ) || !Q_strcmp( http_useragent.string, "xash3d" ))
-	{
-		Q_snprintf( useragent, sizeof( useragent ), "%s/%s (%s-%s; build %d; %s)",
-			XASH_ENGINE_NAME, XASH_VERSION, Q_buildos( ), Q_buildarch( ), Q_buildnum( ), g_buildcommit );
-	}
-	else Q_strncpy( useragent, http_useragent.string, sizeof( useragent ));
-
-	file->query_length = Q_snprintf( file->buf, sizeof( file->buf ),
-		"GET %s%s HTTP/1.1\r\n"
-		"Host: %s:%d\r\n"
-		"User-Agent: %s\r\n"
-		"Accept-Encoding: gzip, deflate\r\n"
-		"Accept: */*\r\n\r\n",
-		file->server->path, file->path,
-		file->server->host, file->server->port,
-		useragent );
-	Q_strncpy( file->query_backup, file->buf, sizeof( file->query_backup ));
-	file->bytes_sent = 0;
-	file->header_size = 0;
-	file->pfn_process = HTTP_FileSendRequest;
-	return 1;
+    // We move the state machine to the next stage, where we initialize our JS fetch!
+    file->pfn_process = HTTP_FileSendRequest;
+        
+    return 1;
 }
+
 
 static int HTTP_FileSendRequest( httpfile_t *file )
 {
-	int res = -1;
+	char full_url[1024];
+    const char *protocol = file->server->is_https ? "https://" : "http://";
 
-	res = send( file->socket, file->buf + file->bytes_sent, file->query_length - file->bytes_sent, 0 );
+    // URL assembly
+    Q_snprintf(full_url, sizeof(full_url), "%s%s:%d%s%s",
+               protocol,
+               file->server->host,
+               file->server->port,
+               file->server->path,
+               file->path);
 
-	if( res >= 0 )
-	{
-		file->bytes_sent += res;
-		file->blocktime = 0;
+    Con_Reportf("[HTTP] Initializing JS Downloader for socket %d\n", file->socket);
+    Con_Reportf("[HTTP] Target URL: %s\n", full_url);
 
-		if( file->bytes_sent >= file->query_length )
-		{
-			if( http_show_headers.value )
-				Con_Reportf( "HTTP: Request sent! (size %d data %s)\n", file->bytes_sent, file->buf );
-			else
-				Con_Reportf( "HTTP: Request sent!\n" );
-			memset( file->buf, 0, sizeof( file->buf ));
-			file->pfn_process = HTTP_FileProcessStream;
-			return 1;
-		}
-	}
-	else
-	{
-		int err = WSAGetLastError();
-		if( err != WSAEWOULDBLOCK && err != WSAENOTCONN )
-		{
-			Con_Printf( S_ERROR "failed to send request: %s\n", NET_ErrorString( ));
-			HTTP_FreeFile( file, true );
-			return 0;
-		}
+    // Run an asynchronous fetch in JS
+    JS_HTTP_Init(full_url, file->socket);
 
-		file->blocktime += host.frametime;
-		file->blockreason = "request send";
-	}
+    file->blocktime = 0;
+    memset(file->buf, 0, sizeof(file->buf));
 
-	return 0;
+    // Set the next phase - reading the stream
+    file->pfn_process = HTTP_FileProcessStream;
+
+    // Return 0. We tell the engine: "The request has gone online. Sleep until the next frame,
+	// and then start checking the incoming chunks in HTTP_FileProcessStream."
+    return 0;
 }
 
 static int HTTP_FileDecompress( httpfile_t *file )
@@ -549,6 +459,7 @@ static void HTTP_AutoClean( void )
 	char buf[1024];
 	httpfile_t *cur, **prev = &http.first_file;
 	sizebuf_t msg;
+	static qboolean was_active = false;
 
 	MSG_Init( &msg, "DlFile", buf, sizeof( buf ));
 
@@ -580,12 +491,32 @@ static void HTTP_AutoClean( void )
 #endif
 		{
 			if( cur->success )
-				Con_Printf( "successfully downloaded %s!\n", cur->path );
+				Con_Printf( "^2successfully downloaded ^3%s^2!^7\n", cur->path );
 		}
 
 		*prev = cur->next;
 		Mem_Free( cur );
 	}
+
+
+	// If the download queue is completely empty after clearing,
+	// force FS sync to save the maps to IndexedDB.
+	if( http.first_file == NULL )
+	{	
+		
+		// we trigger synchronization only once - at the moment the queue transitions from active to empty.
+		if (was_active) 
+		{
+			JS_HTTP_SyncFS();
+			was_active = false; 
+		}
+	}
+	else
+	{
+		was_active = true; // The queue is not empty, let's continue
+	}
+	// =======================
+
 
 #if !XASH_DEDICATED
 	if( MSG_GetNumBytesWritten( &msg ) > 0 )
@@ -696,207 +627,79 @@ process incoming data
 */
 static int HTTP_FileProcessStream( httpfile_t *curfile )
 {
-	char buf[sizeof( curfile->buf )];
-	char *begin = 0;
-	int res;
+    int chunk_size = 0;
+    int full_size = 0;
+    int current_loaded = 0; // For smooth progress
 
-	// if we got there, we are receiving data
-	while(( res = recv( curfile->socket, buf, sizeof( buf ) - curfile->header_size - 1, 0 )) > 0 )
-	{
-		curfile->blocktime = 0;
+    // 1. Check if our fetch failed in JavaScript
+    if (JS_HTTP_IsFailed(curfile->socket))
+    {
+        Con_Printf(S_ERROR "HTTP: JS driver reported download failure for %s\n", curfile->path);
+        HTTP_FreeFile(curfile, true); 
+        return 0;
+    }
 
-		if( !curfile->got_response ) // Response still not received
-		{
-			if( curfile->header_size + res + 1 > sizeof( buf ))
-			{
-				Con_Reportf( S_ERROR "Header too big, the size is %d\n", curfile->header_size );
-				HTTP_FreeFile( curfile, true );
-				return 0;
-			}
+    // 2. Wait for and record the response from the server (file size)
+    if (!curfile->got_response)
+    {
+        full_size = JS_HTTP_GetTotalSize(curfile->socket);
+        if (full_size < 0)
+        {
+            curfile->blocktime += host.frametime;
+            curfile->blockreason = "receiving header";
+            return 0; 
+        }
 
-			memcpy( curfile->buf + curfile->header_size, buf, res );
-			curfile->buf[curfile->header_size + res] = 0;
-			begin = Q_strstr( curfile->buf, "\r\n\r\n" );
+        curfile->size = full_size; 
+        curfile->got_response = true;
+        curfile->blocktime = 0;
+        
+        Con_Reportf("HTTP: Got 200 OK! File size is %d\n", curfile->size);
+    }
 
-			if( begin ) // Got full header
-			{
-				char *content_length;
-				char *content_encoding;
-				char *transfer_encoding;
+    // 3. We take available bytes from the JS buffer directly into the C buffer
+    chunk_size = JS_HTTP_GetBytes(curfile->socket, curfile->buf, sizeof(curfile->buf));
+    
+    if (chunk_size > 0)
+    {
+        curfile->blocktime = 0;
 
-				*begin = 0; // cut string to print out response
+        // Pass the bytes to the original Xash3D function for writing to disk.
+        if (!HTTP_FileSaveReceivedData(curfile, 0, chunk_size))
+        {
+            return 0; 
+        }
+    }
 
-				if( !Q_strstr( curfile->buf, "200 OK" ))
-				{
-					char *p;
+    // 4. Check for download completion and update progress
+    if (curfile->size > 0)
+    {
+        // SMOOTH PROGRESS BAR: Instead of chunk_size we take the absolute value from JS!
+        current_loaded = JS_HTTP_GetLoadedSize(curfile->socket);
+        if (current_loaded > 0)
+        {
+            // Calculate the exact progress offset based on the network load delta
+            http.progress = (float)current_loaded / curfile->size;
+            http.progress_count = 1; // Fix to avoid division by zero or decay
+        }
 
-					int num = -1;
+        // Check for completion
+        if (JS_HTTP_IsCompleted(curfile->socket) || curfile->downloaded >= curfile->size)
+        {
+            Con_Reportf("HTTP: Transfer successfully finished for %s!\n", curfile->path);    
+            HTTP_FreeFile(curfile, false); 
+            return 0;
+        }
+    }
 
-					p = Q_strchr( curfile->buf, '\r' );
-					if( !p ) p = Q_strchr( curfile->buf, '\n' );
-					if( p ) *p = 0;
+    // If there's no data on the network yet, but the fetch hasn't completed, reset the blocktime,
+	// since JS downloads asynchronously and the C code timeout shouldn't be triggered!
+    if (chunk_size == 0)
+    {
+        curfile->blocktime = 0; // Prevents a false "timeout on receiving data" on a slow internet connection
+    }
 
-					// extract the error code, don't assume the response is valid HTTP
-					if( !Q_strncmp( curfile->buf, "HTTP/1.", 7 ))
-					{
-						char tmp[4];
-
-						Q_strncpy( tmp, curfile->buf + 9, sizeof( tmp ));
-						if( Q_isdigit( tmp ))
-							num = Q_atoi( tmp );
-					}
-
-					switch( num )
-					{
-					// TODO: handle redirects
-					case 404:
-						Con_Printf( S_ERROR "%s: file not found\n", curfile->path );
-						break;
-					default:
-						Con_Printf( S_ERROR "%s: bad response: %s\n", curfile->path, curfile->buf );
-						if( http_show_headers.value )
-							Con_Printf( "Request headers: %s", curfile->query_backup );
-						break;
-					}
-
-					HTTP_FreeFile( curfile, true );
-					return 0;
-				}
-
-				content_encoding = Q_stristr( curfile->buf, "Content-Encoding" );
-				if( content_encoding ) // fetch compressed status
-				{
-					content_encoding += sizeof( "Content-Encoding: " ) - 1;
-
-					if( !Q_strnicmp( content_encoding, "gzip", 4 ) && ( content_encoding[4] == '\0' || content_encoding[4] == '\n' || content_encoding[4] == '\r' ))
-						curfile->compressed = true;
-					else
-					{
-						Con_Printf( S_ERROR "%s: bad Content-Encoding: %s\n", curfile->path, content_encoding );
-						if( http_show_headers.value )
-							Con_Printf( "Request headers: %s", curfile->query_backup );
-						HTTP_FreeFile( curfile, true );
-						return 0;
-					}
-				}
-
-				if(( transfer_encoding = Q_stristr( curfile->buf, "Transfer-Encoding: chunked" )))
-				{
-					curfile->size = -1;
-					curfile->chunked = true;
-
-					Con_Reportf( "HTTP: Got 200 OK! Chunked transfer encoding%s\n", curfile->compressed ? ", compressed" : "" );
-				}
-				else if(( content_length = Q_stristr( curfile->buf, "Content-Length: " ) ))
-				{
-					int size;
-
-					content_length += sizeof( "Content-Length: " ) - 1;
-					size = Q_atoi( content_length );
-
-					Con_Reportf( "HTTP: Got 200 OK! File size is %d%s\n", curfile->size, curfile->compressed ? ", compressed" : "" );
-
-					if( !curfile->compressed )
-					{
-						if( ( curfile->size != -1 ) && ( curfile->size != size )) // check size if specified, not used
-							Con_Reportf( S_WARN "Server reports wrong file size for %s!\n", curfile->path );
-					}
-
-					curfile->size = size;
-					curfile->header_size = 0;
-				}
-
-				if( curfile->size == -1 && !curfile->chunked )
-				{
-					// Usually fastdl's reports file size if link is correct
-					Con_Printf( S_ERROR "file size is unknown, refusing download!\n" );
-					HTTP_FreeFile( curfile, true );
-					return 0;
-				}
-
-				if( http_show_headers.value )
-					Con_Reportf( "Response headers: %s\n", curfile->buf );
-
-				curfile->got_response = true; // got response, let's start download
-				begin += 4;
-
-				if( res - ( begin - curfile->buf ) > 0 )
-				{
-					if( !HTTP_FileSaveReceivedData( curfile, begin - curfile->buf, res - ( begin - curfile->buf )))
-						return 0;
-				}
-			}
-			else
-				curfile->header_size += res;
-		}
-		else if( res > 0 )
-		{
-			memcpy( curfile->buf, buf, res );
-
-			// data download
-			if( !HTTP_FileSaveReceivedData( curfile, 0, res ))
-				return 0;
-
-			// as after it will run in same frame
-			if( curfile->checktime > 5 )
-			{
-				float speed = (float)curfile->lastchecksize / ( 5.0f * 1024 );
-
-				curfile->checktime = 0;
-				Con_Reportf( "download speed %f KB/s\n", speed );
-				curfile->lastchecksize = 0;
-			}
-		}
-	}
-
-	if( curfile->size > 0 )
-	{
-		http.progress += (float)curfile->downloaded / curfile->size;
-		http.progress_count++;
-
-		if( curfile->downloaded >= curfile->size )
-		{
-			// chunked files are finalized in FileSaveReceivedData
-			if( curfile->compressed && !curfile->chunked )
-			{
-				curfile->pfn_process = HTTP_FileDecompress;
-				curfile->success = true;
-			}
-			else
-			{
-				HTTP_FreeFile( curfile, false ); // success
-			}
-			return 0;
-		}
-	}
-
-	if( res == 0 )
-	{
-		curfile->blocktime += host.frametime;
-		curfile->blockreason = "waiting for data";
-	}
-
-	if( res < 0 )
-	{
-		int err = WSAGetLastError();
-
-		if( err != WSAEWOULDBLOCK && err != WSAEINPROGRESS )
-		{
-			Con_Reportf( "problem downloading %s: %s\n", curfile->path, NET_ErrorString( ));
-			HTTP_FreeFile( curfile, true );
-			return 0;
-		}
-
-		curfile->blocktime += host.frametime;
-
-		if( !curfile->got_response )
-			curfile->blockreason = "receiving header";
-		else curfile->blockreason = "receiving data";
-		return 0;
-	}
-
-	curfile->checktime += host.frametime;
-	return 0; // don't block
+    return 0;
 }
 
 /*
@@ -996,54 +799,76 @@ HTTP_ParseURL
 */
 static httpserver_t *HTTP_ParseURL( const char *url )
 {
-	httpserver_t *server;
-	int i;
+httpserver_t *server;
+    int i;
+    qboolean is_https = false;
 
-	url = Q_strstr( url, "http://" );
+    // Search for the beginning of the line and determine the protocol
+    const char *p = Q_strstr( url, "https://" );
+    if( p )
+    {
+        is_https = true;
+        url = p + 8; // Move beyond "https://"
+    }
+    else
+    {
+        p = Q_strstr( url, "http://" );
+        if( p )
+        {
+            is_https = false;
+            url = p + 7; // Move beyond "http://"
+        }
+        else
+        {
+            return NULL; // If no protocol is specified at all, the URL is invalid
+        }
+    }
 
-	if( !url )
-		return NULL;
+    server = Z_Calloc( sizeof( httpserver_t ));
+    server->is_https = is_https; // Save the protocol to the server structure!
+    i = 0;
 
-	url += 7;
-	server = Z_Calloc( sizeof( httpserver_t ));
-	i = 0;
+    // Extract the host (before the colon or slash)
+    while( *url && ( *url != ':' ) && ( *url != '/' ) && ( *url != '\r' ) && ( *url != '\n' ))
+    {
+        if( i > sizeof( server->host ) - 1 )
+            return NULL;
 
-	while( *url && ( *url != ':' ) && ( *url != '/' ) && ( *url != '\r' ) && ( *url != '\n' ))
-	{
-		if( i > sizeof( server->host ))
-			return NULL;
+        server->host[i++] = *url++;
+    }
+    server->host[i] = 0;
 
-		server->host[i++] = *url++;
-	}
+    // Extract the port if it is specified explicitly (for example, :8081)
+    if( *url == ':' )
+    {
+        server->port = Q_atoi( ++url );
 
-	server->host[i] = 0;
+        while( *url && ( *url != '/' ) && ( *url != '\r' ) && ( *url != '\n' ))
+            url++;
+    }
+    else
+    {
+        // If there is no port, set the default one depending on the protocol
+        server->port = server->is_https ? 443 : 80;
+    }
 
-	if( *url == ':' )
-	{
-		server->port = Q_atoi( ++url );
+    // Extract the remaining path on the server
+    i = 0;
+    while( *url && ( *url != '\r' ) && ( *url != '\n' ))
+    {
+        if( i > sizeof( server->path ) - 1 )
+            return NULL;
 
-		while( *url && ( *url != '/' ) && ( *url != '\r' ) && ( *url != '\n' ))
-			url++;
-	}
-	else
-		server->port = 80;
+        server->path[i++] = *url++;
+    }
 
-	i = 0;
+    if( i == 0 || server->path[i-1] != '/' )
+        server->path[i++] = '/';
+    
+    server->path[i] = 0;
+    server->next = NULL;
 
-	while( *url && ( *url != '\r' ) && ( *url != '\n' ))
-	{
-		if( i > sizeof( server->path ) - 1 )
-			return NULL;
-
-		server->path[i++] = *url++;
-	}
-
-	if( i == 0 || server->path[i-1] != '/' )
-		server->path[i++] = '/';
-	server->path[i] = 0;
-	server->next = NULL;
-
-	return server;
+    return server;
 }
 
 /*
@@ -1101,7 +926,7 @@ static void HTTP_Clear_f( void )
 			FS_Close( file->file );
 
 		if( file->socket != -1 )
-			closesocket( file->socket );
+			JS_HTTP_Free( file->socket );
 
 		Mem_Free( file );
 	}
@@ -1120,6 +945,13 @@ static void HTTP_Cancel_f( void )
 		return;
 
 	http.first_file->server = NULL;
+	
+	// Before cleaning, we force abort the current JS socket
+	if (http.first_file->socket != -1)
+	{
+		JS_HTTP_Free(http.first_file->socket);
+	}
+	
 	HTTP_FreeFile( http.first_file, true );
 }
 

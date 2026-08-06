@@ -304,9 +304,13 @@ def build(bld):
 			linkflags = [ '-sENVIRONMENT=web', '-sAUTO_JS_LIBRARIES=0',
 						  '--js-library=../engine/platform/emscripten/libopfs.js', '-lwebgl.js', '-lopenal.js', '-lasync.js', '-sNO_POLYFILL',
 						  '--js-library=../engine/platform/emscripten/net_emscripten.js',
+						  '--js-library=../engine/common/http/http_downloader.js', 
+						  '-sEXPORTED_FUNCTIONS=["_main"]',
 						  '-sINITIAL_MEMORY=512mb', '-sSTACK_SIZE=32mb', '-sALLOW_MEMORY_GROWTH=1',
 						  '-sMAX_WEBGL_VERSION=2', '-sMIN_WEBGL_VERSION=2', '-sFULL_ES2=1', # works ok with gl2shim
-						  '-sEXPORT_ALL', '-sEXPORTED_FUNCTIONS=_main,_malloc,_free,___errno_location', '-sEXPORTED_RUNTIME_METHODS=callMain,addRunDependency,removeRunDependency',
+						  '-sEXPORT_ALL', '-sEXPORTED_FUNCTIONS=_main,_malloc,_free,___errno_location', 
+						  '-sEXPORTED_RUNTIME_METHODS=cwrap,callMain,addRunDependency,removeRunDependency,AsciiToString,HEAPU8,HEAP32,HEAPU32',
+						  '-sEXPORTED_FUNCTIONS=["_malloc", "___errno_location"]',
 						  '-sGL_POOL_TEMP_BUFFERS=0', '-sGL_PREINITIALIZED_CONTEXT=1', '-sMODULARIZE', 
 						  # '--profiling-funcs',
 						  ]
